@@ -1,0 +1,9 @@
+{
+  "name": "score-splitter",
+  "build": { "dockerfile": "../Dockerfile", "context": ".." },
+  "forwardPorts": [7860],
+  "portsAttributes": {
+    "7860": { "label": "API", "onAutoForward": "silent", "visibility": "public" }
+  },
+  "postStartCommand": "setsid nohup /opt/venv/bin/uvicorn main:app --host 0.0.0.0 --port 7860 > /tmp/api.log 2>&1 & setsid nohup bash -c 'for i in 1 2 3 4 5 6; do sleep 15; gh codespace ports visibility 7860:public -c \"$CODESPACE_NAME\" && break; done' > /tmp/port.log 2>&1 &"
+}
