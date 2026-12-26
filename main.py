@@ -2,10 +2,13 @@ import os, re, shutil, subprocess, tempfile, time, uuid, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import cv2
+import numpy as np
+import pypdfium2 as pdfium
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from music21 import converter, layout, stream
+from music21 import converter, duration, layout, note, spanner, stream
 from PIL import Image, ImageOps
 
 app = FastAPI(title="Score Splitter")
@@ -15,9 +18,11 @@ AUDIVERIS = "/opt/audiveris/bin/Audiveris"
 MSCORE = shutil.which("mscore3") or shutil.which("musescore3") or "musescore3"
 HOME = "/tmp/home"
 os.makedirs(HOME, exist_ok=True)
-MAX_BYTES = 25 * 1024 * 1024
+MAX_BYTES, MAX_PAGES = 25 * 1024 * 1024, 20
+STYLE = ('<museScore version="3.02"><Style><createMultiMeasureRests>1</createMultiMeasureRests>'
+         '<minEmptyMeasures>2</minEmptyMeasures></Style></museScore>')
 JOBS = {}
-POOL = ThreadPoolExecutor(max_workers=1)  # máy miễn phí: xử lý lần lượt
+POOL = ThreadPoolExecutor(max_workers=1)
 
 
 class UserError(Exception):
@@ -25,112 +30,324 @@ class UserError(Exception):
 
 
 def run(cmd, timeout):
-    env = {**os.environ, "HOME": HOME}
-    return subprocess.run(["xvfb-run", "-a", *cmd], env=env, capture_output=True,
-                          text=True, errors="replace", timeout=timeout)
+    return subprocess.run(["xvfb-run", "-a", *cmd], env={**os.environ, "HOME": HOME},
+                          capture_output=True, text=True, errors="replace", timeout=timeout)
 
 
-def prepare_input(paths, work):
-    """PDF giữ nguyên; ảnh được xoay đúng chiều, chuyển xám, gộp nhiều trang thành 1 PDF."""
-    if len(paths) == 1 and paths[0].suffix.lower() == ".pdf":
-        return paths[0]
-    pages = []
+# ---------- 1. Lọc ảnh ----------
+def deskew(gray):
+    small = cv2.resize(gray, None, fx=800 / gray.shape[1], fy=800 / gray.shape[1])
+    ink = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+    h, w = ink.shape
+
+    def sharpness(angle):
+        m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+        return np.var(cv2.warpAffine(ink, m, (w, h)).sum(axis=1, dtype=np.float64))
+
+    best = max(np.arange(-4, 4.01, 0.2), key=sharpness)
+    if abs(best) < 0.15:
+        return gray
+    h, w = gray.shape
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), float(best), 1)
+    return cv2.warpAffine(gray, m, (w, h), flags=cv2.INTER_CUBIC, borderValue=255)
+
+
+def clean_page(bgr, strong):
+    # Kênh sáng nhất làm nhạt mực màu (dấu mộc, watermark màu), mực đen vẫn đen
+    gray = bgr.max(axis=2)
+    h, w = gray.shape
+    scale = min(max(1.0, 2480 / w), (18_000_000 / (w * h)) ** 0.5)
+    gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    gray = deskew(gray)
+    if not strong:
+        return gray
+    # Ước lượng nền giấy rồi chia ra để khử bóng và giấy ố
+    small = cv2.resize(gray, None, fx=0.25, fy=0.25)
+    bg = cv2.medianBlur(cv2.dilate(small, np.ones((7, 7), np.uint8)), 21)
+    bg = cv2.resize(bg, (gray.shape[1], gray.shape[0]))
+    flat = cv2.divide(gray, bg, scale=255)
+    cut = cv2.threshold(flat, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[0]
+    cut = float(np.clip(cut, 140, 195))  # sáng hơn mức này = watermark / nền
+    local = cv2.adaptiveThreshold(flat, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                  cv2.THRESH_BINARY_INV, 51, 15)
+    ink = cv2.bitwise_and(local, ((flat < cut) * 255).astype(np.uint8))
+    ink[flat < 100] = 255  # giữ ruột các mảng đen đậm
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    tiny = stats[:, cv2.CC_STAT_AREA] < 4  # chấm dôi, staccato lớn hơn nhiều
+    tiny[0] = False
+    ink[tiny[labels]] = 0
+    return 255 - ink
+
+
+def load_pages(paths):
     for p in paths:
-        try:
-            img = ImageOps.exif_transpose(Image.open(p)).convert("L")
-        except Exception:
-            raise UserError("Chỉ nhận 1 file PDF, hoặc một hay nhiều ảnh JPG/PNG.")
-        if min(img.size) < 900:
-            raise UserError("Ảnh quá nhỏ. Hãy chụp gần, rõ hơn hoặc dùng bản quét 300 dpi.")
-        scale = 1.0
-        if img.width < 2000:
-            scale = 2000 / img.width
-        scale = min(scale, (18_000_000 / (img.width * img.height)) ** 0.5)
-        img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
-        pages.append(ImageOps.autocontrast(img, cutoff=1))
+        if p.suffix.lower() == ".pdf":
+            doc = pdfium.PdfDocument(str(p))
+            if len(doc) > MAX_PAGES:
+                raise UserError(f"PDF dài quá {MAX_PAGES} trang, hãy chia nhỏ.")
+            for page in doc:
+                w, h = page.get_size()
+                scale = min(300 / 72, (18_000_000 / (w * h)) ** 0.5)
+                yield np.array(page.render(scale=scale).to_pil().convert("RGB"))
+        else:
+            try:
+                img = ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+            except Exception:
+                raise UserError("Chỉ nhận PDF hoặc ảnh JPG/PNG.")
+            if min(img.size) < 900:
+                raise UserError("Ảnh quá nhỏ. Hãy chụp rõ hơn hoặc dùng bản quét 300 dpi.")
+            yield np.array(img)
+
+
+def prepare_input(paths, work, strong):
+    pages = []
+    for rgb in load_pages(paths):
+        pages.append(Image.fromarray(clean_page(rgb[:, :, ::-1], strong)))
+        if len(pages) > MAX_PAGES:
+            raise UserError(f"Quá {MAX_PAGES} trang.")
     out = work / "input.pdf"
     pages[0].save(out, save_all=True, append_images=pages[1:], resolution=300)
     return out
 
 
+# ---------- 2. Kiểm toán tiết tấu ----------
+def mark(elements, color):
+    for e in elements:
+        e.style.color = color
+
+
+def shift(box, after, delta):
+    for e in after:
+        box.setElementOffset(e, e.offset + delta)
+
+
+def fix_dot(box, els, missing):
+    found = [i for i in range(len(els) - 1)
+             if not els[i].duration.dots and not els[i].duration.tuplets
+             and els[i].quarterLength == 2 * missing
+             and 0 < els[i + 1].quarterLength <= missing]
+    if len(found) != 1:  # nhiều khả năng thì không đoán
+        return False
+    i = found[0]
+    els[i].duration.dots = 1
+    shift(box, els[i + 1:], missing)
+    mark([els[i]], "orange")
+    return True
+
+
+def tuplet_runs(els, extra):
+    """Nhóm 3/5/6 nốt bằng nhau; ưu tiên đúng một cụm nối đuôi (beam)."""
+    def usable(run):
+        return (len({e.quarterLength for e in run}) == 1 and run[0].quarterLength > 0
+                and not any(e.duration.tuplets or e.duration.dots for e in run)
+                and any(not e.isRest for e in run))
+
+    beamed, run = [], []
+    for e in els:
+        types = [b.type for b in getattr(e, "beams", [])][:1]
+        if types == ["start"]:
+            run = [e]
+        elif run:
+            run.append(e)
+        if types == ["stop"]:
+            if len(run) in (3, 5, 6) and usable(run):
+                beamed.append(run)
+            run = []
+
+    def saving(r):
+        return (len(r) - (2 if len(r) == 3 else 4)) * r[0].quarterLength
+
+    if beamed and sum(saving(r) for r in beamed) == extra:
+        return beamed
+    found = []
+    for n in (3, 5, 6):
+        for i in range(len(els) - n + 1):
+            r = els[i:i + n]
+            normal = 2 if n == 3 else 4
+            if usable(r) and saving(r) == extra and r[0].offset % (normal * r[0].quarterLength) == 0:
+                found.append(r)
+    return found if len(found) == 1 else []
+
+
+def fix_tuplets(box, els, extra):
+    runs = tuplet_runs(els, extra)
+    for r in runs:
+        n, normal, old = len(r), 2 if len(r) == 3 else 4, r[0].quarterLength
+        for k, e in enumerate(r):
+            t = duration.Tuplet(n, normal)
+            if k in (0, n - 1):
+                t.type = "start" if k == 0 else "stop"
+            later = [x for x in box.notesAndRests if x.offset > e.offset]
+            e.duration.appendTuplet(t)
+            shift(box, later, e.quarterLength - old)
+        mark(r, "orange")
+    return bool(runs)
+
+
+def audit(part):
+    """Trả về (số ô đã tự sửa, danh sách ô còn nghi ngờ)."""
+    fixed, bad, sig, pickup = 0, [], None, False
+    measures = list(part.getElementsByClass(stream.Measure))
+    for idx, m in enumerate(measures):
+        sig = m.timeSignature or sig
+        if not sig:
+            continue
+        bar = sig.barDuration.quarterLength
+        boxes = list(m.voices) or [m]
+        for v, box in enumerate(boxes):
+            els = list(box.notesAndRests)
+            if not els:
+                continue
+            if len(els) == 1 and els[0].isRest:
+                els[0].duration = duration.Duration(bar)
+                continue
+            diff = bar - box.highestTime
+            if diff == 0 or (v > 0 and diff > 0):
+                continue
+            if diff > 0 and idx == 0:  # ô lấy đà
+                pickup = True
+                m.paddingLeft = diff
+                continue
+            if diff > 0 and pickup and idx == len(measures) - 1:
+                continue
+            ok = fix_dot(box, els, diff) if diff > 0 else fix_tuplets(box, els, -diff)
+            if ok and box.highestTime == bar:
+                fixed += 1
+                continue
+            mark(box.notesAndRests, "red")
+            bad.append(m.number)
+            gap = bar - box.highestTime
+            if gap > 0 and (gap * 16) % 1 == 0:
+                rest = note.Rest(quarterLength=gap)
+                rest.style.color = "red"
+                box.insert(box.highestTime, rest)
+    return fixed, sorted(set(bad))
+
+
+# ---------- 3. Tách bè và xuất ----------
 def safe(name):
-    return re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip(" ._")[:60] or "Part"
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip(" ._")[:50] or "Part"
 
 
-def instrument_groups(score):
-    """Gộp 2 khuông của piano/harp thành một phân phổ."""
+def groups_of(score):
     groups = {}
-    for i, part in enumerate(score.parts):
-        key = str(part.id).split("-Staff")[0] if isinstance(part, stream.PartStaff) else f"#{i}"
-        groups.setdefault(key, []).append(part)
+    for i, p in enumerate(score.parts):
+        key = str(p.id).split("-Staff")[0] if isinstance(p, stream.PartStaff) else f"#{i}"
+        groups.setdefault(key, []).append(p)
     return list(groups.values())
 
 
-def split_and_convert(mxl, outdir, prefix):
-    score = converter.parse(mxl)
-    made, failed = [], []
-    for n, parts in enumerate(instrument_groups(score), 1):
-        name = f"{prefix}{n:02d}_{safe(parts[0].partName or 'Part')}"
-        single = stream.Score()
-        if score.metadata:
-            single.insert(0, score.metadata)
-        for p in parts:
-            single.insert(0, p)
-        if len(parts) > 1:
-            single.insert(0, layout.StaffGroup(parts, symbol="brace", barTogether=True))
-        xml = outdir.parent / f"{name}.musicxml"
-        mscz = outdir / f"{name}.mscz"
-        try:
-            single.write("musicxml", fp=xml)
-            run([MSCORE, "-o", str(mscz), str(xml)], 180)
-        except Exception as e:
-            print("Lỗi bè", name, e, flush=True)
-        if mscz.exists():
-            made.append(mscz.name)
-        else:
-            failed.append(name)
-            if xml.exists():  # giữ lại MusicXML để mở thủ công
-                shutil.copy(xml, outdir / xml.name)
-    return made, failed
+def load_movements(mxls):
+    """Nối các đoạn theo VỊ TRÍ khuông khi số bè bằng nhau."""
+    scores = [converter.parse(m) for m in mxls]
+    all_groups = [groups_of(s) for s in scores]
+    shape = [len(g) for g in all_groups[0]]
+    if any([len(g) for g in gs] != shape for gs in all_groups):
+        return [(f"doan{i}_", s, gs) for i, (s, gs) in enumerate(zip(scores, all_groups), 1)]
+    base = all_groups[0]
+    for later in all_groups[1:]:
+        for g1, g2 in zip(base, later):
+            for p1, p2 in zip(g1, g2):
+                number = max((m.number for m in p1.getElementsByClass(stream.Measure)), default=0)
+                for m in list(p2.getElementsByClass(stream.Measure)):
+                    number += 1
+                    m.number = number
+                    p1.append(m)
+                for sp in list(p2.getElementsByClass(spanner.Spanner)):
+                    p1.insert(0, sp)
+    return [("", scores[0], base)]
 
 
-def process(job_id, paths, work):
-    job = JOBS[job_id]
+def strip_layout(part):
+    for el in list(part.recurse()):
+        if isinstance(el, (layout.PageLayout, layout.SystemLayout, layout.StaffLayout)):
+            el.activeSite.remove(el)
+
+
+def export_part(score, parts, name, out, style):
+    single = stream.Score()
+    if score.metadata:
+        single.insert(0, score.metadata)
+    for p in parts:
+        single.insert(0, p)
+    if len(parts) > 1:
+        single.insert(0, layout.StaffGroup(parts, symbol="brace", barTogether=True))
+    xml = out.parent / f"{name}.musicxml"
+    mscz = out / f"{name}.mscz"
     try:
-        job.update(step="Đang đọc nốt nhạc")
-        source = prepare_input(paths, work)
-        omr = work / "omr"
-        out = work / "parts"
+        single.write("musicxml", fp=xml)
+        run([MSCORE, "-S", str(style), "-o", str(mscz), str(xml)], 180)
+        if not mscz.exists():
+            raise RuntimeError("không tạo được mscz")
+        for ext in ("pdf", "mxl"):
+            run([MSCORE, "-o", str(out / f"{name}.{ext}"), str(mscz)], 180)
+    except Exception as e:
+        print("Lỗi bè", name, repr(e), flush=True)
+        if xml.exists():
+            shutil.copy(xml, out / xml.name)
+    return mscz.exists()
+
+
+def process(job, paths, work, strong):
+    try:
+        job.update(step="1/4 Xóa watermark và lọc ảnh", progress=5, ceil=20)
+        source = prepare_input(paths, work, strong)
+        omr, out = work / "omr", work / "parts"
         omr.mkdir()
         out.mkdir()
-        result = run([AUDIVERIS, "-batch", "-transcribe", "-export",
-                      "-output", str(omr), "--", str(source)], 900)
-        mxls = sorted(omr.rglob("*.mxl"))
+        job.update(step="2/4 Quét nốt nhạc", progress=20, ceil=65)
+        res = run([AUDIVERIS, "-batch", "-transcribe", "-export", "-output", str(omr),
+                   "--", str(source)], 1500)
+        mxls = sorted(omr.rglob("*.mxl"),
+                      key=lambda p: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", p.name)])
         if not mxls:
-            print(result.stdout[-4000:], result.stderr[-2000:], flush=True)
-            raise UserError("Không nhận diện được bản nhạc. Ảnh có thể quá mờ, nghiêng, "
-                            "thiếu sáng hoặc độ phân giải thấp. Hãy dùng bản quét 300 dpi.")
-        job.update(step="Đang tách bè và tạo file MuseScore")
-        made, failed = [], []
-        for i, mxl in enumerate(mxls, 1):
-            m, f = split_and_convert(mxl, out, f"chuong{i}_" if len(mxls) > 1 else "")
-            made += m
-            failed += f
-            shutil.copy(mxl, out / f"tong_pho_{i}.mxl")
-        if not made:
-            raise UserError("Đã đọc được nhạc nhưng không tạo được file .mscz. Xem log backend.")
-        zpath = work / "parts.zip"
-        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+            print(res.stdout[-4000:], res.stderr[-2000:], flush=True)
+            raise UserError("Không nhận diện được. Hãy chụp thẳng, đủ sáng, hoặc dùng bản quét "
+                            "300 dpi; cũng thử tắt/bật ô lọc mạnh.")
+        job.update(step="3/4 Kiểm toán tiết tấu và tách bè", progress=65, ceil=72)
+        todo, dropped = [], []
+        for prefix, score, groups in load_movements(mxls):
+            for n, parts in enumerate(groups, 1):
+                name = f"{prefix}{n:02d}_{safe(parts[0].partName or 'Part')}"
+                if not any(list(p.recurse().notes) for p in parts):
+                    dropped.append(name)
+                    continue
+                fixed, bad = 0, set()
+                for p in parts:
+                    strip_layout(p)
+                    try:
+                        f, b = audit(p)
+                        fixed += f
+                        bad.update(b)
+                    except Exception as e:
+                        print("Lỗi kiểm toán", name, repr(e), flush=True)
+                        bad.add("không kiểm được")
+                todo.append((score, parts, name, fixed, [str(x) for x in sorted(bad, key=str)]))
+        style = work / "parts.mss"
+        style.write_text(STYLE)
+        result = []
+        for i, (score, parts, name, fixed, bad) in enumerate(todo):
+            job.update(step=f"4/4 Xuất {name} ({i + 1}/{len(todo)})",
+                       progress=72 + 26 * i // len(todo), ceil=72 + 26 * (i + 1) // len(todo))
+            ok = export_part(score, parts, name, out, style)
+            result.append({"name": name, "fixed": fixed, "bad": bad, "ok": ok,
+                           "pdf": (out / f"{name}.pdf").exists()})
+        if not any(r["ok"] for r in result):
+            raise UserError("Không tạo được phân phổ nào. Xem /tmp/api.log.")
+        for i, m in enumerate(mxls, 1):
+            shutil.copy(m, out / f"tong_pho_goc_{i}.mxl")
+        shutil.copy(source, out / "anh_da_loc.pdf")
+        with zipfile.ZipFile(work / "parts.zip", "w", zipfile.ZIP_DEFLATED) as z:
             for f in sorted(out.iterdir()):
                 z.write(f, f.name)
-        job.update(status="done", zip=str(zpath), parts=made, failed=failed)
+        job.update(status="done", step="Xong", progress=100, ceil=100, parts=result, dropped=dropped)
     except UserError as e:
         job.update(status="error", error=str(e))
     except subprocess.TimeoutExpired:
-        job.update(status="error", error="Xử lý quá lâu. Hãy thử ít trang hơn (1–3 trang).")
+        job.update(status="error", error="Xử lý quá lâu. Hãy thử ít trang hơn.")
     except Exception as e:
         print("Lỗi:", repr(e), flush=True)
-        job.update(status="error", error="Lỗi khi xử lý bản nhạc. Xem log backend để biết chi tiết.")
+        job.update(status="error", error="Lỗi xử lý. Xem /tmp/api.log trong Codespace.")
 
 
 @app.get("/")
@@ -140,14 +357,14 @@ def health():
 
 
 @app.post("/jobs")
-def create_job(files: list[UploadFile] = File(...)):
-    for jid, j in list(JOBS.items()):  # dọn file cũ hơn 1 giờ
+def create_job(files: list[UploadFile] = File(...), strong: bool = Form(True)):
+    for jid, j in list(JOBS.items()):
         if j["status"] != "working" and time.time() - j["time"] > 3600:
             shutil.rmtree(j["work"], ignore_errors=True)
             del JOBS[jid]
     work = Path(tempfile.mkdtemp(prefix="score_"))
     paths, total = [], 0
-    for i, f in enumerate(files[:20]):
+    for i, f in enumerate(files[:MAX_PAGES]):
         data = f.file.read(MAX_BYTES + 1)
         total += len(data)
         if total > MAX_BYTES:
@@ -156,24 +373,37 @@ def create_job(files: list[UploadFile] = File(...)):
         p = work / f"in{i:02d}{Path(f.filename or '').suffix.lower() or '.jpg'}"
         p.write_bytes(data)
         paths.append(p)
-    job_id = uuid.uuid4().hex
-    JOBS[job_id] = {"status": "working", "step": "Đang chờ đến lượt",
-                    "time": time.time(), "work": str(work)}
-    POOL.submit(process, job_id, paths, work)
-    return {"id": job_id}
+    jid = uuid.uuid4().hex
+    JOBS[jid] = {"status": "working", "step": "Đang chờ đến lượt", "progress": 2, "ceil": 4,
+                 "time": time.time(), "work": str(work)}
+    POOL.submit(process, JOBS[jid], paths, work, strong)
+    return {"id": jid}
 
 
-@app.get("/jobs/{job_id}")
-def job_status(job_id: str):
-    j = JOBS.get(job_id)
-    if not j:
-        raise HTTPException(404, "Không còn tác vụ này. Backend có thể vừa khởi động lại.")
-    return {k: v for k, v in j.items() if k not in ("zip", "work", "time")}
+def get_job(jid):
+    if jid not in JOBS:
+        raise HTTPException(404, "Không còn tác vụ này (backend có thể vừa khởi động lại).")
+    return JOBS[jid]
 
 
-@app.get("/jobs/{job_id}/download")
-def download(job_id: str):
-    j = JOBS.get(job_id)
-    if not j or j["status"] != "done":
+@app.get("/status/{jid}")
+def status(jid: str):
+    return {k: v for k, v in get_job(jid).items() if k not in ("work", "time")}
+
+
+@app.get("/pdf/{jid}/{index}")
+def preview(jid: str, index: int):
+    j = get_job(jid)
+    if j["status"] != "done" or not 0 <= index < len(j["parts"]) or not j["parts"][index]["pdf"]:
+        raise HTTPException(404, "Không có PDF.")
+    name = j["parts"][index]["name"]
+    return FileResponse(Path(j["work"]) / "parts" / f"{name}.pdf", media_type="application/pdf",
+                        filename=f"{name}.pdf", content_disposition_type="inline")
+
+
+@app.get("/download/{jid}")
+def download(jid: str):
+    j = get_job(jid)
+    if j["status"] != "done":
         raise HTTPException(404, "File chưa sẵn sàng.")
-    return FileResponse(j["zip"], filename="phan_pho.zip", media_type="application/zip")
+    return FileResponse(Path(j["work"]) / "parts.zip", filename="phan_pho.zip")
