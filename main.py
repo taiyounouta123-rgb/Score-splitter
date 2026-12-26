@@ -8,12 +8,14 @@ import pypdfium2 as pdfium
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from music21 import converter, duration, layout, note, spanner, stream
+from music21 import (articulations, converter, defaults, duration, expressions, layout,
+                     note, spanner, stream)
 from PIL import Image, ImageOps
 
 app = FastAPI(title="Score Splitter")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
+defaults.author = ""  # bỏ chữ "Music21" ở góc bản nhạc
 AUDIVERIS = "/opt/audiveris/bin/Audiveris"
 MSCORE = shutil.which("mscore3") or shutil.which("musescore3") or "musescore3"
 HOME = "/tmp/home"
@@ -159,14 +161,7 @@ def tuplet_runs(els, extra):
 
     if beamed and sum(saving(r) for r in beamed) == extra:
         return beamed
-    found = []
-    for n in (3, 5, 6):
-        for i in range(len(els) - n + 1):
-            r = els[i:i + n]
-            normal = 2 if n == 3 else 4
-            if usable(r) and saving(r) == extra and r[0].offset % (normal * r[0].quarterLength) == 0:
-                found.append(r)
-    return found if len(found) == 1 else []
+    return []
 
 
 def fix_tuplets(box, els, extra):
@@ -235,6 +230,65 @@ def groups_of(score):
         key = str(p.id).split("-Staff")[0] if isinstance(p, stream.PartStaff) else f"#{i}"
         groups.setdefault(key, []).append(p)
     return list(groups.values())
+
+
+def merge_split_parts(groups):
+    """Ghép các bè bị tách do tên đổi giữa các dòng (Flute 1 -> Flt. 1)."""
+    if any(len(g) != 1 for g in groups):
+        return groups
+    info = []
+    for i, g in enumerate(groups):
+        ms = list(g[0].getElementsByClass(stream.Measure))
+        on = [k for k, m in enumerate(ms) if list(m.recurse().notes)]
+        if not on:
+            return groups
+        clef = [c.sign for c in g[0].recurse().getElementsByClass("Clef")][:1]
+        info.append((on[0], on[-1], i, clef, ms))
+    blocks, end = [], -1
+    for item in sorted(info, key=lambda x: x[0]):
+        if item[0] > end:
+            blocks.append([])
+        blocks[-1].append(item)
+        end = max(end, item[1])
+    k = len(blocks[0])
+    if len(blocks) < 2 or k < 2 or any(len(b) != k for b in blocks):
+        return groups
+    for b in blocks:
+        b.sort(key=lambda x: x[2])
+    if any([x[3] for x in b] != [x[3] for x in blocks[0]] for b in blocks):
+        return groups
+    for pos in range(k):
+        first = blocks[0][pos]
+        base = groups[first[2]][0]
+        for block in blocks[1:]:
+            start, stop, i, _, ms = block[pos]
+            other = groups[i][0]
+            for n in range(start, min(stop + 1, len(first[4]))):
+                base.replace(first[4][n], ms[n])
+            for sp in list(other.getElementsByClass(spanner.Spanner)):
+                base.insert(0, sp)
+    return [groups[x[2]] for x in blocks[0]]
+
+
+def fix_bows(part):
+    """OCR hay đọc ký hiệu cung thành chữ H, V: đổi lại thành ký hiệu thật."""
+    bows = {"H": articulations.DownBow, "V": articulations.UpBow, "∨": articulations.UpBow}
+    for n in part.recurse().notes:
+        keep = []
+        for ly in n.lyrics:
+            text = (ly.text or "").strip()
+            if text in bows:
+                n.articulations.append(bows[text]())
+            elif text not in ("", "-"):
+                keep.append(ly)
+        n.lyrics = keep
+    for t in list(part.recurse().getElementsByClass(expressions.TextExpression)):
+        if t.content.strip() in bows:
+            after = t.activeSite.notes.stream()
+            near = [n for n in after if n.offset >= t.offset]
+            if near:
+                near[0].articulations.append(bows[t.content.strip()]())
+                t.activeSite.remove(t)
 
 
 def load_movements(mxls):
@@ -307,7 +361,7 @@ def process(job, paths, work, strong):
         job.update(step="3/4 Kiểm toán tiết tấu và tách bè", progress=65, ceil=72)
         todo, dropped = [], []
         for prefix, score, groups in load_movements(mxls):
-            for n, parts in enumerate(groups, 1):
+            for n, parts in enumerate(merge_split_parts(groups), 1):
                 name = f"{prefix}{n:02d}_{safe(parts[0].partName or 'Part')}"
                 if not any(list(p.recurse().notes) for p in parts):
                     dropped.append(name)
@@ -315,6 +369,7 @@ def process(job, paths, work, strong):
                 fixed, bad = 0, set()
                 for p in parts:
                     strip_layout(p)
+                    fix_bows(p)
                     try:
                         f, b = audit(p)
                         fixed += f
