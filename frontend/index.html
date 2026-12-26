@@ -5,34 +5,29 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Tách phân phổ</title>
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Phân phổ">
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon.png">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;700&display=swap">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
 <main>
   <h1>Tách tổng phổ thành phân phổ</h1>
-  <div class="staff" id="staff" aria-hidden="true"><span>♪</span><span>♫</span><span>♩</span><span>♬</span></div>
-
   <label for="url">Địa chỉ backend</label>
   <input id="url" type="url" placeholder="https://ten-codespace-7860.app.github.dev" autocapitalize="off" autocorrect="off">
   <button type="button" id="test" class="plain">Kiểm tra kết nối</button>
-
   <div class="row">
     <label class="pick">Chụp bản nhạc<input id="camera" type="file" accept="image/*" capture="environment"></label>
     <label class="pick">Chọn PDF hoặc ảnh<input id="file" type="file" accept="application/pdf,image/*" multiple></label>
   </div>
-  <p id="chosen">Chưa chọn file. Chụp nhiều trang: bấm chụp lần lượt từng trang.</p>
+  <p id="chosen">Chưa chọn file.</p>
   <button type="button" id="clear" class="plain">Xoá danh sách</button>
+  <label class="check"><input type="checkbox" id="strong" checked> Lọc mạnh: xoá watermark, bóng đổ, giấy ố</label>
   <button type="button" id="go" disabled>Tách phân phổ</button>
-
+  <progress id="bar" max="100" value="0" hidden></progress>
   <p id="status" role="status"></p>
   <ul id="parts"></ul>
-  <a id="download" hidden>Tải file ZIP</a>
+  <a id="download" hidden>Tải file ZIP (mscz, mxl, pdf)</a>
 </main>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>
-
